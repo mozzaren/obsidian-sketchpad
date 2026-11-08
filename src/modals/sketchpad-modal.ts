@@ -1454,16 +1454,21 @@ export default class SketchpadView extends ItemView {
 		this.toolController.activateLayer(layerName);
 		this.canvasPanel.classList.remove(...toolCursorClasses);
 		this.cursorOverlay?.setSuppressed(true);
-		const resourcePath = this.app.vault.getResourcePath(file);
-		const bounds = await this.imagePlacementController.begin(layer, resourcePath);
-		if (!bounds) {
-			this.viewport.updateCanvasPanelCursor();
-			this.cursorOverlay?.setSuppressed(false);
-			new Notice('Could not read the image file.');
-			return;
+		const assetBytes = await this.app.vault.readBinary(file);
+		const assetUrl = URL.createObjectURL(new Blob([assetBytes], { type: `image/${file.extension}` }));
+		try {
+			const bounds = await this.imagePlacementController.begin(layer, assetUrl);
+			if (!bounds) {
+				this.viewport.updateCanvasPanelCursor();
+				this.cursorOverlay?.setSuppressed(false);
+				new Notice('Could not read the image file.');
+				return;
+			}
+			// placement is represented by the lasso tool, the same way an active selection is
+			this.switchTool('lasso');
+		} finally {
+			URL.revokeObjectURL(assetUrl);
 		}
-		// placement is represented by the lasso tool, the same way an active selection is
-		this.switchTool('lasso');
 	}
 
 	performUndo(): void {

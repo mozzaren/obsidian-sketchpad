@@ -1,6 +1,6 @@
 {
 	"name": "sketchpad",
-	"version": "1.1.1",
+	"version": "1.1.2",
 	"description": "Create sketches and drawings in an intuitive digital art interface. Work with a pencil, pen, brush, or marker with pressure sensitivity. Each drawing tool has its own layer.",
 	"main": "main.js",
 	"type": "module",
