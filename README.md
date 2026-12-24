@@ -1,5 +1,5 @@
 # Sketchpad
-![Sketchpad Screenshot](images/Sketchpad%201.1.0.png)
+![Sketchpad Screenshot](images/Sketchpad%201.2.0.png)
 
 A raster drawing plugin for [Obsidian MD](https://obsidian.md/) that aims to emulate the typical digital drawing experience with inspiration from traditional sketching.
 
@@ -20,6 +20,11 @@ The layers and their associated tools are as follow:
 > [!IMPORTANT]
 > The marker tool can draw on any layer (except for paper), not just the extra layers.
 
+# Tools
+![Top toolbar](images/toolbar.png)
+
+*Tools from left to right: Eyedropper, Lasso, Pencil, Pen, Brush, Eraser, Marker, Hand tool, Zoom in tool, Zoom out tool, Rotate tool*
+
 ## Layer settings
 ![Layer settings on left sidebar](images/left-sidebar.png)
 
@@ -35,23 +40,42 @@ A grid overlay can be toggled on or off. The size, color, and opacity of the gri
 
 The layers can be reordered except for the Paper layer which always remains at the bottom of the stack.
 
-
-## Drawing tool settings
-![Top toolbar](images/toolbar.png)
-
-*Tools from left to right: Eyedropper, Lasso, Pencil, Pen, Brush, Eraser, Marker, Hand tool, Zoom in tool, Zoom out tool, Rotate tool*
+## Tool panels
 
 ![Tool settings on right sidebar](images/right-sidebar.png)
 
-- **Color**: pick from a color picker that uses the [Okhsl color space by Björn Ottosson](https://bottosson.github.io/posts/colorpicker/).
-- **Size slider**: 1-200 pixels
-    - With optional custom pressure curve.
-- **Opacity slider**
-    - With optional custom pressure curve.
+*Click the icons on the right vertical toolbar to reveal the panels. From top to bottom: Color picker, Tool presets, Tool settings*
+
+### Color picker
+- **Color sliders**: pick colors by using color sliders that uses the [Okhsl color space by Björn Ottosson](https://bottosson.github.io/posts/colorpicker/).
+- **Color swatches**: click to apply the color of a swatch to the current tool; press and hold a swatch to save the current tool color into it. 
+    - Choose number of swatches (0–100) in the plugin settings.
+
+![Swatches only](images/swatch-only.png)
+
+*Click the swatches icon in the color picker title to show only the swatches in the panel.*
+### Tool presets
+- Create a tool preset by clicking the save icon in the tool settings panel's header. Choose what settings you want to save from a checklist.
+- Click a tool preset to apply the saved tool settings to the currently active drawing tool.
+- Click the menu button on a saved preset to rename or delete it.
+### Tool settings
+- **Tip shape**: Circle, Square, Triangle
+- **Tip shape customization sliders**
+    - **Squash**
+    - **Skew**
+    - **Rotation**
+- **Spacing slider**: distance between each stamp of a drawing stroke in percentages of the size of the tool tip. 
+    - Uncheck the setting to have the stroke always be continous.
 - **Hardness slider**
 - **Blending Mode**: Normal, Replace Alpha, Compare Density
-- **Optional**: hide cursor when drawing. Cursor remains visible when hovering.
-
+- **Optional settings**
+    - Hide cursor when drawing. Cursor remains visible when hovering.
+    - Always show circle cursor for drawing tools regardless of tip shape.
+- **Tip size** : 1-200 pixels
+    - With optional custom pressure curve.
+    - Minimum size 1 pixel toggle: prevent the tip size from going below 1px (invisible) regardless of pen pressure.
+- **Tip opacity**
+    - With optional custom pressure curve.
 > [!IMPORTANT]
 > Enable `Windows Ink` to have pressure sensitivity on Windows devices.
 
@@ -80,6 +104,8 @@ The layers can be reordered except for the Paper layer which always remains at t
     - Two-finger pinch to rotate, zoom, and pan.
     - Two-finger tap to undo.
     - Three-finger tap to redo.
+
+- Free canvas rotation or snap canvas rotation to multiples of an angle.
 
 > [!IMPORTANT]
 > Enabling `Touch to draw` in the settings will make the one-finger gesture draw instead of panning the canvas. All other touch gestures remain the same.

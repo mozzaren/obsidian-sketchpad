@@ -1,11 +1,11 @@
 import { Plugin } from 'obsidian';
 import SketchpadView, { SKETCHPAD_VIEW_TYPE } from './modals/sketchpad-modal';
 import { registerOraEmbedPreview } from './rendering/ora-embed';
-import { cloneToolSettings, type ToolSettings, type ToolSettingsMap } from './utilities/tool-settings';
-import { DEFAULT_TOOL_HOTKEYS, DEFAULT_ROTATE_HOTKEYS, DEFAULT_SIZE_HOTKEYS, DEFAULT_ROTATE_SENSITIVITY, DEFAULT_FILE_NAME, DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT, DEFAULT_PAPER_COLOR, DEFAULT_GRID_SIZE, DEFAULT_GRID_COLOR, DEFAULT_GRID_OPACITY, DEFAULT_LAYER_ORDER, DEFAULT_AUTOSAVE_INTERVAL_MINUTES, DEFAULT_PREDICTION_DISTANCE_MS, DEFAULT_PREDICTION_SENSITIVITY } from './utilities/constants';
-import type { ToolName, ViewTool, RotateAction, SizeAction, LayerName } from './utilities/types';
+import { cloneToolSettings, sanitizeToolPresets, type ToolSettings, type ToolSettingsMap } from './utilities/tool-settings';
+import { DEFAULT_TOOL_HOTKEYS, DEFAULT_ROTATE_HOTKEYS, DEFAULT_SIZE_HOTKEYS, DEFAULT_ROTATE_SENSITIVITY, DEFAULT_ROTATION_SNAP, DEFAULT_FILE_NAME, DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT, DEFAULT_PAPER_COLOR, DEFAULT_GRID_SIZE, DEFAULT_GRID_COLOR, DEFAULT_GRID_OPACITY, DEFAULT_LAYER_ORDER, DEFAULT_AUTOSAVE_INTERVAL_MINUTES, DEFAULT_PREDICTION_DISTANCE_MS, DEFAULT_PREDICTION_SENSITIVITY, COLOR_SWATCH_COUNT_OPTIONS, DEFAULT_COLOR_SWATCH_COUNT, DEFAULT_COLOR_SWATCHES } from './utilities/constants';
+import type { ToolName, ToolPreset, ViewTool, RotateAction, SizeAction, LayerName } from './utilities/types';
 import { SketchpadSettingTab } from './utilities/settings';
-import { sanitizeAutosaveInterval, sanitizeDimension, sanitizeGridOpacity, sanitizeGridSize, sanitizeLayerOrder, sanitizePaperColor, sanitizePanelPos, sanitizePredictionDistance, sanitizePredictionSensitivity } from './utilities/utils';
+import { sanitizeAutosaveInterval, sanitizeColorSwatches, sanitizeDimension, sanitizeGridOpacity, sanitizeGridSize, sanitizeLayerOrder, sanitizePaperColor, sanitizePanelPos, sanitizePredictionDistance, sanitizePredictionSensitivity, sanitizeRotationSnap } from './utilities/utils';
 import { repairHotkeyBindings, type HotkeyBindings } from './utilities/hotkeys';
 
 interface SketchpadPluginData {
@@ -19,6 +19,7 @@ interface SketchpadPluginData {
 	pointerPredictionSensitivity?: number;
 
 	hideCursorWhileDrawing?: boolean;
+	alwaysCircleTipPreview?: boolean;
 
 	leftSidebarPos?: { x: number; y: number };
 	rightSidebarPos?: { x: number; y: number };
@@ -27,6 +28,7 @@ interface SketchpadPluginData {
 
 	rotateHotkeys?: Partial<Record<RotateAction, string>>;
 	rotateSensitivity?: number;
+	rotationSnap?: number;
 
 	sizeHotkeys?: Partial<Record<SizeAction, string>>;
 
@@ -50,6 +52,11 @@ interface SketchpadPluginData {
 	layerPanelCollapsed?: boolean;
 	toolSettingsCollapsed?: boolean;
 	okhslPickerCollapsed?: boolean;
+	colorSwatchCount?: number;
+	colorSwatches?: string[];
+	colorSwatchesOnly?: boolean;
+	toolPresets?: ToolPreset[];
+	presetsPanelCollapsed?: boolean;
 }
 
 export default class SketchpadPlugin extends Plugin {
@@ -61,11 +68,13 @@ export default class SketchpadPlugin extends Plugin {
 	pointerPredictionDistanceMs = DEFAULT_PREDICTION_DISTANCE_MS;
 	pointerPredictionSensitivity = DEFAULT_PREDICTION_SENSITIVITY;
 	hideCursorWhileDrawing = false;
+	alwaysCircleTipPreview = false;
 	leftSidebarPos: { x: number; y: number } | null = null;
 	rightSidebarPos: { x: number; y: number } | null = null;
 	toolHotkeys: Partial<Record<ViewTool, string>> = { ...DEFAULT_TOOL_HOTKEYS };
 	rotateHotkeys: Partial<Record<RotateAction, string>> = { ...DEFAULT_ROTATE_HOTKEYS };
 	rotateSensitivity = DEFAULT_ROTATE_SENSITIVITY;
+	rotationSnap = DEFAULT_ROTATION_SNAP;
 	sizeHotkeys: Partial<Record<SizeAction, string>> = { ...DEFAULT_SIZE_HOTKEYS };
 	defaultFileName = DEFAULT_FILE_NAME;
 	defaultImageWidth = DEFAULT_IMAGE_WIDTH;
@@ -82,6 +91,11 @@ export default class SketchpadPlugin extends Plugin {
 	layerPanelCollapsed = false;
 	toolSettingsCollapsed = false;
 	okhslPickerCollapsed = false;
+	colorSwatchCount = DEFAULT_COLOR_SWATCH_COUNT;
+	colorSwatches: string[] = [...DEFAULT_COLOR_SWATCHES];
+	colorSwatchesOnly = false;
+	toolPresets: ToolPreset[] = [];
+	presetsPanelCollapsed = true;
 
 	private autosaveTimerId = 0; // 0 = autosave is disabled
 
@@ -96,6 +110,7 @@ export default class SketchpadPlugin extends Plugin {
 		this.pointerPredictionDistanceMs = sanitizePredictionDistance(data?.pointerPredictionDistanceMs, DEFAULT_PREDICTION_DISTANCE_MS);
 		this.pointerPredictionSensitivity = sanitizePredictionSensitivity(data?.pointerPredictionSensitivity, DEFAULT_PREDICTION_SENSITIVITY);
 		this.hideCursorWhileDrawing = data?.hideCursorWhileDrawing ?? false;
+		this.alwaysCircleTipPreview = data?.alwaysCircleTipPreview ?? false;
 		this.leftSidebarPos = sanitizePanelPos(data?.leftSidebarPos);
 		this.rightSidebarPos = sanitizePanelPos(data?.rightSidebarPos);
 
@@ -108,6 +123,7 @@ export default class SketchpadPlugin extends Plugin {
 		this.toolHotkeys = hotkeyBindings.toolHotkeys;
 		this.rotateHotkeys = hotkeyBindings.rotateHotkeys;
 		this.rotateSensitivity = data?.rotateSensitivity ?? DEFAULT_ROTATE_SENSITIVITY;
+		this.rotationSnap = sanitizeRotationSnap(data?.rotationSnap, DEFAULT_ROTATION_SNAP);
 		this.sizeHotkeys = hotkeyBindings.sizeHotkeys;
 		if (hotkeysRepaired) { void this.saveToolSettings();}
 		
@@ -126,6 +142,11 @@ export default class SketchpadPlugin extends Plugin {
 		this.layerPanelCollapsed = data?.layerPanelCollapsed ?? false;
 		this.toolSettingsCollapsed = data?.toolSettingsCollapsed ?? false;
 		this.okhslPickerCollapsed = data?.okhslPickerCollapsed ?? false;
+		this.colorSwatchCount = data?.colorSwatchCount !== undefined && COLOR_SWATCH_COUNT_OPTIONS.includes(data.colorSwatchCount) ? data.colorSwatchCount : DEFAULT_COLOR_SWATCH_COUNT;
+		this.colorSwatches = sanitizeColorSwatches(data?.colorSwatches, this.colorSwatchCount);
+		this.colorSwatchesOnly = this.colorSwatchCount > 0 && (data?.colorSwatchesOnly ?? false);
+		this.toolPresets = sanitizeToolPresets(data?.toolPresets);
+		this.presetsPanelCollapsed = data?.presetsPanelCollapsed ?? true;
 
 		this.registerExtensions(['ora'], SKETCHPAD_VIEW_TYPE);
 
@@ -214,11 +235,13 @@ export default class SketchpadPlugin extends Plugin {
 			pointerPredictionDistanceMs: this.pointerPredictionDistanceMs,
 			pointerPredictionSensitivity: this.pointerPredictionSensitivity,
 			hideCursorWhileDrawing: this.hideCursorWhileDrawing,
+			alwaysCircleTipPreview: this.alwaysCircleTipPreview,
 			leftSidebarPos: this.leftSidebarPos ?? undefined,
 			rightSidebarPos: this.rightSidebarPos ?? undefined,
 			toolHotkeys: this.toolHotkeys,
 			rotateHotkeys: this.rotateHotkeys,
 			rotateSensitivity: this.rotateSensitivity,
+			rotationSnap: this.rotationSnap,
 			sizeHotkeys: this.sizeHotkeys,
 			defaultFileName: this.defaultFileName,
 			defaultImageWidth: this.defaultImageWidth,
@@ -235,6 +258,11 @@ export default class SketchpadPlugin extends Plugin {
 			layerPanelCollapsed: this.layerPanelCollapsed,
 			toolSettingsCollapsed: this.toolSettingsCollapsed,
 			okhslPickerCollapsed: this.okhslPickerCollapsed,
+			colorSwatchCount: this.colorSwatchCount,
+			colorSwatches: this.colorSwatches,
+			colorSwatchesOnly: this.colorSwatchesOnly,
+			toolPresets: this.toolPresets,
+			presetsPanelCollapsed: this.presetsPanelCollapsed,
 		} satisfies SketchpadPluginData);
 	}
 
@@ -256,6 +284,18 @@ export default class SketchpadPlugin extends Plugin {
 	notifyCursorSettingsChanged(): void {
 		for (const leaf of this.app.workspace.getLeavesOfType(SKETCHPAD_VIEW_TYPE)) {
 			(leaf.view as SketchpadView).updateCursorConfig();
+		}
+	}
+
+	notifyColorSwatchSettingsChanged(): void {
+		for (const leaf of this.app.workspace.getLeavesOfType(SKETCHPAD_VIEW_TYPE)) {
+			(leaf.view as SketchpadView).updateColorSwatches();
+		}
+	}
+
+	notifyToolPresetsChanged(): void {
+		for (const leaf of this.app.workspace.getLeavesOfType(SKETCHPAD_VIEW_TYPE)) {
+			(leaf.view as SketchpadView).updateToolPresets();
 		}
 	}
 

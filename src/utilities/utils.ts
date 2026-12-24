@@ -1,4 +1,4 @@
-import { AUTOSAVE_INTERVAL_OPTIONS, DEFAULT_AUTOSAVE_INTERVAL_MINUTES, DEFAULT_LAYER_ORDER, DEFAULT_PAPER_COLOR, MAX_GRID_SIZE, MAX_IMAGE_DIMENSION, MIN_PREDICTION_DISTANCE_MS, MAX_PREDICTION_DISTANCE_MS, MIN_PREDICTION_SENSITIVITY, MAX_PREDICTION_SENSITIVITY, PREDICTION_MIN_VEL_AT_ZERO, PREDICTION_MIN_VEL_AT_FULL, WINDOWS_RESERVED_BASENAMES } from './constants';
+import { AUTOSAVE_INTERVAL_OPTIONS, DEFAULT_AUTOSAVE_INTERVAL_MINUTES, DEFAULT_COLOR_SWATCHES, DEFAULT_LAYER_ORDER, DEFAULT_PAPER_COLOR, MAX_GRID_SIZE, MAX_IMAGE_DIMENSION, MIN_PREDICTION_DISTANCE_MS, MAX_PREDICTION_DISTANCE_MS, MIN_PREDICTION_SENSITIVITY, MAX_PREDICTION_SENSITIVITY, PREDICTION_MIN_VEL_AT_ZERO, PREDICTION_MIN_VEL_AT_FULL, WINDOWS_RESERVED_BASENAMES, MIN_ROTATION_SNAP, MAX_ROTATION_SNAP } from './constants';
 import type { LayerName } from './types';
 
 export function validateCrossPlatformFileName(name: string): string | null {
@@ -45,6 +45,12 @@ export function sanitizePaperColor(value: string | undefined): string {
     return DEFAULT_PAPER_COLOR;
 }
 
+export function sanitizeColorSwatches(value: unknown, count: number): string[] {
+    const result = (Array.isArray(value) ? value : []).filter((c): c is string => typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c));
+    while (result.length < count) result.push(DEFAULT_COLOR_SWATCHES[result.length] ?? '#ffffff');
+    return result;
+}
+
 export function sanitizeGridSize(value: number | undefined, fallback: number): number {
     if (typeof value !== 'number' || !Number.isFinite(value)) {
         return fallback;
@@ -71,6 +77,13 @@ export function sanitizePredictionSensitivity(value: number | undefined, fallbac
 		return fallback;
 	}
 	return Math.min(MAX_PREDICTION_SENSITIVITY, Math.max(MIN_PREDICTION_SENSITIVITY, Math.round(value)));
+}
+
+export function sanitizeRotationSnap(value: number | undefined, fallback: number): number {
+	if (typeof value !== 'number' || !Number.isFinite(value)) {
+		return fallback;
+	}
+	return Math.min(MAX_ROTATION_SNAP, Math.max(MIN_ROTATION_SNAP, Math.round(value)));
 }
 
 /** Map a 0–100 sensitivity slider value to the internal MIN_VELOCITY (px/ms).

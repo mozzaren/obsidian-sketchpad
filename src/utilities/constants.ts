@@ -11,6 +11,14 @@ export const DEFAULT_PAPER_COLOR = '#ffffff';
 export const MAX_IMAGE_DIMENSION = 4096;
 export const THUMBNAIL_MAX_DIMENSION = 256;
 
+export const DEFAULT_COLOR_SWATCH_COUNT = 20;
+export const COLOR_SWATCH_COUNT_OPTIONS: number[] = Array.from({ length: 11 }, (_, i) => i * 10); // 0..100 step 10
+export const DEFAULT_COLOR_SWATCHES = 
+	['#ffffff', '#c4c4c4', '#7f7f7f', '#000000', '#860314',
+	'#ee1e23', '#f98027', '#fff300', '#21b047', '#089ee4',
+	'#3e48c0', '#a248a7', '#b57b58', '#fbb0c9', '#ffca0a',
+	'#f0e6b1', '#b8e222', '#9cd9e9', '#7092bb', '#c8bfe6'];
+
 export const DEFAULT_GRID_SIZE = 20;
 export const DEFAULT_GRID_COLOR = '#42bef8';
 export const DEFAULT_GRID_OPACITY = 40; // percent, 0-100
@@ -110,6 +118,11 @@ export const PREDICTION_MIN_VEL_AT_ZERO = 2.0;
 export const PREDICTION_MIN_VEL_AT_FULL = 0.1;
 export const MIN_ROTATE_SENSITIVITY = 1;
 export const MAX_ROTATE_SENSITIVITY = 90;
+
+// degrees between snapped rotation steps (0 = off)
+export const MIN_ROTATION_SNAP = 0;
+export const MAX_ROTATION_SNAP = 180;
+export const DEFAULT_ROTATION_SNAP = 0;
 
 export const WHEEL_ZOOM_FACTOR = 1.1; // Zoom factor applied per mouse-wheel notch when zooming with the wheel
 

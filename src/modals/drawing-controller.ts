@@ -201,7 +201,7 @@ export class DrawingController {
 		const layer = this.deps.tools.getTargetLayer(tool);
 		const settings = this.deps.plugin.toolSettings[tool];
 		const point = this.deps.viewport.getPoint(event);
-		this.deps.engine.beginStroke(layer, point, { tool, ...settings });
+		this.deps.engine.beginStroke(layer, point, { tool, ...settings }, this.deps.viewport.view);
 		this.drawLivePreview(this.activeDrawTool);
 		this.deps.canvas.setPointerCapture(event.pointerId);
 	};
@@ -281,6 +281,9 @@ export class DrawingController {
 		if (!this.deps.engine.isDrawing() || !this.activeDrawTool) {
 			return;
 		}
+		// drop the preview-only tail before appending the final real sample,
+		// otherwise the real point would be appended after the predicted points
+		this.deps.engine.rollbackPredictedTail();
 		this.deps.engine.appendPoint(this.deps.viewport.getPoint(event));
 		const layer = this.deps.tools.getTargetLayer(this.activeDrawTool);
 		this.deps.engine.finishStroke(layer);
@@ -450,6 +453,6 @@ export class DrawingController {
 		}
 		const raw = event.pressure.toFixed(2);
 		const used = this.deps.viewport.getPressure(event).toFixed(2);
-		sidebar.pressureReadoutEl.setText(`Pointer: ${event.pointerType} · raw: ${raw} · used: ${used}`);
+		sidebar.pressureReadoutEl.setText(`Pointer:\u00a0${event.pointerType} · raw:\u00a0${raw} · used:\u00a0${used}`);
 	}
 }

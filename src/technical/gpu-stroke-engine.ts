@@ -12,10 +12,12 @@ import {
 	type GpuTexture,
 	writeCanvasToTexture,
 } from '../rendering/gpu-texture-layer';
-import { BLIT_SHADER, LAYER_COMPOSITE_SHADER, SELECTION_EXTRACT_SHADER, SELECTION_QUAD_SHADER, STAMP_SHADER, STROKE_BUILD_SHADER, STROKE_COMPOSITE_SHADER, STROKE_PREVIEW_SHADER, type ShaderSource } from '../rendering/shaders';
+import { BLIT_SHADER, LAYER_COMPOSITE_SHADER, SEGMENT_SHADER, SELECTION_EXTRACT_SHADER, SELECTION_QUAD_SHADER, STAMP_SHADER, STROKE_BUILD_SHADER, STROKE_COMPOSITE_SHADER, STROKE_PREVIEW_SHADER, type ShaderSource } from '../rendering/shaders';
 import { TextureHistoryStack } from '../history/texture-history';
 import { getLayerFallbackColor } from '../utilities/layer-colors';
 import { buildPressureCurveSampler, type PressureCurveSampler } from './pressure-curve';
+import { compensateTipForView, computeTipTransform, type TipTransform } from './tip-shape';
+import type { ViewTransform } from './view-transform';
 import type { DrawingEngine } from './drawing-engine';
 import { DEFAULT_SELECTION_TRANSFORM, getTransformedCorners } from './selection-geometry';
 import type { LayerName, OraDocument, OraLayer, Point, SelectionBounds, SelectionTransform, Stroke, StrokeParams, ToolName } from '../utilities/types';
@@ -44,8 +46,10 @@ export class GpuStrokeEngine implements DrawingEngine {
 	private readonly linearSampler: WebGLSampler;
 	private readonly emptyVao: WebGLVertexArrayObject;
 	private readonly stampVao: WebGLVertexArrayObject;
+	private readonly segmentVao: WebGLVertexArrayObject;
 
 	private readonly stampProgram: ProgramInfo;
+	private readonly segmentProgram: ProgramInfo;
 	private readonly strokeBuildProgram: ProgramInfo;
 	private readonly strokeCompositeProgram: ProgramInfo;
 	private readonly layerCompositeProgram: ProgramInfo;
@@ -83,11 +87,19 @@ export class GpuStrokeEngine implements DrawingEngine {
 	// new Float32Array (or number[]) on every pointermove while drawing.
 	private stampData = new Float32Array(0);
 	private stampWriteIndex = 0; // next free slot in stampData (floats)
+	private segmentData = new Float32Array(0);
+	private segmentWriteIndex = 0; // next free slot in segmentData (floats)
 
 	private currentStroke: Stroke | null = null;
 	private sizeSampler: PressureCurveSampler | null = null;
 	private opacitySampler: PressureCurveSampler | null = null;
+	private tipTransform: TipTransform | null = null;
 	private lastRenderedPoint = 0;
+	// distance from the last placed stamp to the end of the last processed segment;
+	// carried across segments so spacing is honored between pointer samples, not just within them
+	private stampDistanceCarry = 0;
+	private predictedCarry = 0;
+	private strokeFinishing = false;
 	private strokeBounds: Bounds = { ...EMPTY_BOUNDS };
 	private dirtyBounds: Bounds = { ...EMPTY_BOUNDS };
 	// pointer prediction: trailing points appended from the browser's
@@ -97,6 +109,9 @@ export class GpuStrokeEngine implements DrawingEngine {
 	private predictedBackupTex!: GpuTexture;
 	private predictedBackupRect: ScissorRect | null = null;
 	private predictedCount = 0;
+	private predictedRealCount = 0;
+	private predictedLastRenderedPoint = 0;
+	private predictedStrokeBounds: Bounds | null = null;
 	private rgbColor = { r: 0, g: 0, b: 0 };
 	private lastStackResult!: GpuTexture;
 	// persistent full-canvas framebuffer holding the last composited frame
@@ -130,8 +145,10 @@ export class GpuStrokeEngine implements DrawingEngine {
 		this.mipmapSampler = this.createSampler(this.gl.LINEAR_MIPMAP_LINEAR, this.gl.LINEAR);
 		this.emptyVao = this.requireVertexArray();
 		this.stampVao = this.requireVertexArray();
+		this.segmentVao = this.requireVertexArray();
 
-		this.stampProgram = this.createProgram(STAMP_SHADER, ['uCanvasSize']);
+		this.stampProgram = this.createProgram(STAMP_SHADER, ['uCanvasSize', 'uTransform', 'uShape']);
+		this.segmentProgram = this.createProgram(SEGMENT_SHADER, ['uCanvasSize', 'uBoundFactor', 'uInverseTransform', 'uShape', 'uHardness']);
 		this.strokeBuildProgram = this.createProgram(STROKE_BUILD_SHADER, ['uColor', 'uMode', 'uMaskTex', 'uBaselineTex']);
 		this.strokeCompositeProgram = this.createProgram(STROKE_COMPOSITE_SHADER, ['uMode', 'uStrokeTex', 'uBaseTex']);
 		this.layerCompositeProgram = this.createProgram(LAYER_COMPOSITE_SHADER, ['uOpacity', 'uBlendMode', 'uSrcTex', 'uDstTex']);
@@ -172,7 +189,15 @@ export class GpuStrokeEngine implements DrawingEngine {
 			return;
 		}
 		const savedDirty = { ...this.dirtyBounds };
-		this.updateStrokeTextures();
+		// real points rendered here still need their region presented on the
+		// next preview pass, even if the predicted tail adds no stamps
+		const rendered = this.updateStrokeTextures();
+		if (rendered) {
+			this.dirtyBounds.left = Math.min(this.dirtyBounds.left, rendered.x);
+			this.dirtyBounds.top = Math.min(this.dirtyBounds.top, rendered.y);
+			this.dirtyBounds.right = Math.max(this.dirtyBounds.right, rendered.x + rendered.width);
+			this.dirtyBounds.bottom = Math.max(this.dirtyBounds.bottom, rendered.y + rendered.height);
+		}
 		if (savedDirty.left !== Infinity) {
 			this.dirtyBounds.left = Math.min(this.dirtyBounds.left, savedDirty.left);
 			this.dirtyBounds.top = Math.min(this.dirtyBounds.top, savedDirty.top);
@@ -188,8 +213,8 @@ export class GpuStrokeEngine implements DrawingEngine {
 
 		// predicted stamps lie on segments from the anchor through the predicted
 		// points; expand by a couple of stamp diameters so the snapshot covers
-		// every stamp the tail can produce
-		const margin = this.currentStroke.size * 2;
+		// every stamp the tail can produce (including a snapped 1px minimum-size stamp)
+		const margin = Math.max(1, this.currentStroke.size * 2 * (this.tipTransform?.boundFactor ?? 1));
 		let left = anchor.x;
 		let top = anchor.y;
 		let right = anchor.x;
@@ -210,6 +235,10 @@ export class GpuStrokeEngine implements DrawingEngine {
 
 		copyTextureRegion(this.gl, this.maskTex, this.predictedBackupTex, x, y, x, y, width, height);
 		this.predictedBackupRect = { x, y, width, height };
+		this.predictedCarry = this.stampDistanceCarry;
+		this.predictedRealCount = strokePoints.length;
+		this.predictedLastRenderedPoint = this.lastRenderedPoint;
+		this.predictedStrokeBounds = { ...this.strokeBounds };
 		for (const point of points) {
 			strokePoints.push(point);
 		}
@@ -231,23 +260,32 @@ export class GpuStrokeEngine implements DrawingEngine {
 			this.dirtyBounds.right = Math.max(this.dirtyBounds.right, rect.x + rect.width);
 			this.dirtyBounds.bottom = Math.max(this.dirtyBounds.bottom, rect.y + rect.height);
 		}
-		const realCount = this.currentStroke.points.length - this.predictedCount;
-		this.currentStroke.points.length = realCount;
-		this.lastRenderedPoint = Math.min(this.lastRenderedPoint, realCount);
+		this.currentStroke.points.length = this.predictedRealCount;
+		this.lastRenderedPoint = this.predictedLastRenderedPoint;
+		this.stampDistanceCarry = this.predictedCarry;
+		if (this.predictedStrokeBounds) {
+			this.strokeBounds = this.predictedStrokeBounds;
+		}
 		this.predictedBackupRect = null;
 		this.predictedCount = 0;
+		this.predictedStrokeBounds = null;
 	}
 
-	beginStroke(layer: OraLayer, point: Point, stroke: StrokeParams & { tool: ToolName }): void {
+	beginStroke(layer: OraLayer, point: Point, stroke: StrokeParams & { tool: ToolName }, view?: ViewTransform): void {
 		this.currentStroke = { ...stroke, points: [point] };
 		this.sizeSampler = stroke.pressureSize ? buildPressureCurveSampler(stroke.pressureSizeCurve) : null;
 		this.opacitySampler = stroke.pressureOpacity ? buildPressureCurveSampler(stroke.pressureOpacityCurve) : null;
+		const tip = computeTipTransform(stroke);
+		this.tipTransform = view ? compensateTipForView(tip, stroke.tipShape, view) : tip;
 		this.rgbColor = this.parseColor(stroke.color);
 		this.lastRenderedPoint = 0;
+		this.stampDistanceCarry = 0;
+		this.strokeFinishing = false;
 		this.strokeBounds = { ...EMPTY_BOUNDS };
 		this.dirtyBounds = { ...EMPTY_BOUNDS };
 		this.predictedBackupRect = null;
 		this.predictedCount = 0;
+		this.predictedStrokeBounds = null;
 
 		clearTexture(this.gl, this.maskTex);
 		clearTexture(this.gl, this.strokeColorTex);
@@ -265,6 +303,7 @@ export class GpuStrokeEngine implements DrawingEngine {
 
 		// predicted points are preview-only; strip them before the stroke is baked into the layer texture
 		this.rollbackPredictedTail();
+		this.strokeFinishing = true;
 		this.updateStrokeTextures();
 
 		const liveTex = this.layerTextures.get(layer.name);
@@ -293,6 +332,7 @@ export class GpuStrokeEngine implements DrawingEngine {
 		this.opacitySampler = null;
 		this.predictedBackupRect = null;
 		this.predictedCount = 0;
+		this.predictedStrokeBounds = null;
 	}
 
 	renderBase(): void {
@@ -783,6 +823,7 @@ export class GpuStrokeEngine implements DrawingEngine {
 		}
 		this.history.clear();
 		this.deleteProgram(this.stampProgram);
+		this.deleteProgram(this.segmentProgram);
 		this.deleteProgram(this.strokeBuildProgram);
 		this.deleteProgram(this.strokeCompositeProgram);
 		this.deleteProgram(this.layerCompositeProgram);
@@ -793,6 +834,7 @@ export class GpuStrokeEngine implements DrawingEngine {
 		this.gl.deleteSampler(this.nearestSampler);
 		this.gl.deleteSampler(this.linearSampler);
 		this.gl.deleteVertexArray(this.stampVao);
+		this.gl.deleteVertexArray(this.segmentVao);
 		this.gl.deleteVertexArray(this.emptyVao);
 
 		this.gl.getExtension('WEBGL_lose_context')?.loseContext();
@@ -966,8 +1008,9 @@ export class GpuStrokeEngine implements DrawingEngine {
 		}
 
 		const stampCount = this.collectNewStamps();
-		if (stampCount > 0) {
-			this.runStampPass(stampCount);
+		const segmentCount = this.segmentWriteIndex / 8;
+		if (stampCount > 0 || segmentCount > 0) {
+			this.runStrokeStampPass(stampCount, segmentCount);
 		}
 
 		const scissor = this.toScissorRect(this.dirtyBounds);
@@ -987,24 +1030,30 @@ export class GpuStrokeEngine implements DrawingEngine {
 		if (!this.currentStroke) {
 			return 0;
 		}
+		this.stampWriteIndex = 0;
+		this.segmentWriteIndex = 0;
 		const points = this.currentStroke.points;
 		if (points.length === 0) {
 			return 0;
 		}
 
-		this.stampWriteIndex = 0;
 		if (this.lastRenderedPoint === 0) {
 			this.pushStampInstance(points[0]!);
 			this.lastRenderedPoint = 1;
 		}
 		while (this.lastRenderedPoint < points.length) {
-			this.pushSegmentInstances(points[this.lastRenderedPoint - 1]!, points[this.lastRenderedPoint]!);
+			const isPredicted = this.predictedCount > 0 && this.lastRenderedPoint >= this.predictedRealCount;
+			this.pushSegmentInstances(points[this.lastRenderedPoint - 1]!, points[this.lastRenderedPoint]!, isPredicted);
 			this.lastRenderedPoint += 1;
 		}
-		return this.stampWriteIndex / 5;
+		if (this.strokeFinishing && this.stampDistanceCarry > 0) {
+			this.pushStampInstance(points[points.length - 1]!);
+			this.stampDistanceCarry = 0;
+		}
+		return this.stampWriteIndex / 6;
 	}
 
-	private pushSegmentInstances(a: Point, b: Point): void {
+	private pushSegmentInstances(a: Point, b: Point, isPredicted = false): void {
 		if (!this.currentStroke) {
 			return;
 		}
@@ -1021,38 +1070,127 @@ export class GpuStrokeEngine implements DrawingEngine {
 		if (this.currentStroke.minimumSize && currentSize < 1) {
 			currentSize = 1;
 		}
-		const spacing = Math.max(1, currentSize * 0.15);
-		const steps = Math.ceil(distance / spacing);
+		const pixelMode = this.currentStroke.minimumSize && currentSize <= 1;
+		if (!this.currentStroke.spacingEnabled && !pixelMode) {
+			this.stampDistanceCarry = 0;
+			this.pushSegmentInstance(a, b);
+			return;
+		}
+		// pixel-mode stamps are snapped to the grid, so 0.5px spacing is already
+		// dense enough to keep them connected while still respecting the setting
+		const spacing = this.currentStroke.spacingEnabled
+			? Math.max(pixelMode ? 0.5 : 1, currentSize * (this.currentStroke.tipSpacing / 100) * (this.tipTransform?.boundFactor ?? 1))
+			: 0.5;
 
-		for (let i = 1; i <= steps; i += 1) {
-			const t = i / steps;
+		let carry = this.stampDistanceCarry;
+		if (carry >= spacing) {
+			if (isPredicted) {
+				// never backfill real polyline pixels from the preview tail;
+				// overdue stamps are emitted when the next real segment arrives
+				carry %= spacing;
+			} else {
+				this.backfillStamps(spacing);
+				carry = this.stampDistanceCarry;
+			}
+		}
+		let offset = spacing - carry;
+		let lastOffset = -carry;
+		while (offset <= distance) {
+			const t = offset / distance;
 			this.pushStampInstance({
 				x: a.x + dx * t,
 				y: a.y + dy * t,
 				pressure: (a.pressure ?? 1) + ((b.pressure ?? 1) - (a.pressure ?? 1)) * t,
 			});
+			lastOffset = offset;
+			offset += spacing;
 		}
+		this.stampDistanceCarry = distance - lastOffset;
 	}
 
-	private pushStampInstance(point: Point): void {
+	private pushSegmentInstance(a: Point, b: Point): void {
 		if (!this.currentStroke) {
 			return;
 		}
-		const pressure = point.pressure ?? 1;
-		const sizeFactor = this.sizeSampler?.evaluate(pressure) ?? 1;
-		const opacityFactor = this.opacitySampler?.evaluate(pressure) ?? 1;
-		let size = this.currentStroke.size * sizeFactor;
-		if (this.currentStroke.minimumSize && size < 1) {
-			size = 1;
+		const pa = a.pressure ?? 1;
+		const pb = b.pressure ?? 1;
+		let sizeA = this.currentStroke.size * (this.sizeSampler?.evaluate(pa) ?? 1);
+		let sizeB = this.currentStroke.size * (this.sizeSampler?.evaluate(pb) ?? 1);
+		if (this.currentStroke.minimumSize) {
+			sizeA = Math.max(1, sizeA);
+			sizeB = Math.max(1, sizeB);
 		}
-		const opacity = (this.currentStroke.opacity / 100) * opacityFactor;
-		const radius = size / 2;
+		const radiusA = sizeA / 2;
+		const radiusB = sizeB / 2;
+		const boundFactor = this.tipTransform?.boundFactor ?? 1;
+		const boundA = radiusA * boundFactor + 1;
+		const boundB = radiusB * boundFactor + 1;
+		this.expandStrokeBounds(
+			Math.min(a.x - boundA, b.x - boundB),
+			Math.min(a.y - boundA, b.y - boundB),
+			Math.max(a.x + boundA, b.x + boundB),
+			Math.max(a.y + boundA, b.y + boundB),
+		);
+		const needed = this.segmentWriteIndex + 8;
+		if (this.segmentData.length < needed) {
+			const bigger = new Float32Array(Math.max(needed, this.segmentData.length * 2));
+			bigger.set(this.segmentData);
+			this.segmentData = bigger;
+		}
+		const i = this.segmentWriteIndex;
+		this.segmentData[i] = a.x;
+		this.segmentData[i + 1] = a.y;
+		this.segmentData[i + 2] = b.x;
+		this.segmentData[i + 3] = b.y;
+		this.segmentData[i + 4] = radiusA;
+		this.segmentData[i + 5] = radiusB;
+		this.segmentData[i + 6] = this.strokeAlpha(pa);
+		this.segmentData[i + 7] = this.strokeAlpha(pb);
+		this.segmentWriteIndex = needed;
+	}
 
-		const left = point.x - radius;
-		const top = point.y - radius;
-		const right = point.x + radius;
-		const bottom = point.y + radius;
+	// pressure can shrink spacing below the pending carry; stamp the overdue
+	// positions along the already-processed polyline so spacing keeps its phase
+	private backfillStamps(spacing: number): void {
+		if (!this.currentStroke) {
+			return;
+		}
+		const points = this.currentStroke.points;
+		const total = this.stampDistanceCarry;
+		let target = total % spacing;
+		let base = 0;
+		for (let i = this.lastRenderedPoint - 1; i > 0 && target < total; i -= 1) {
+			const p1 = points[i]!;
+			const p0 = points[i - 1]!;
+			const dx = p1.x - p0.x;
+			const dy = p1.y - p0.y;
+			const segLen = Math.sqrt(dx * dx + dy * dy);
+			if (segLen === 0) {
+				continue;
+			}
+			while (target <= base + segLen && target < total) {
+				const f = (target - base) / segLen;
+				this.pushStampInstance({
+					x: p1.x - dx * f,
+					y: p1.y - dy * f,
+					pressure: (p1.pressure ?? 1) + ((p0.pressure ?? 1) - (p1.pressure ?? 1)) * f,
+				});
+				target += spacing;
+			}
+			base += segLen;
+		}
+		this.stampDistanceCarry %= spacing;
+	}
 
+	private strokeAlpha(pressure: number): number {
+		if (!this.currentStroke) {
+			return 0;
+		}
+		const opacityFactor = this.opacitySampler?.evaluate(pressure) ?? 1;
+		return (this.currentStroke.opacity / 100) * opacityFactor;
+	}
+
+	private expandStrokeBounds(left: number, top: number, right: number, bottom: number): void {
 		this.strokeBounds.left = Math.min(this.strokeBounds.left, left);
 		this.strokeBounds.top = Math.min(this.strokeBounds.top, top);
 		this.strokeBounds.right = Math.max(this.strokeBounds.right, right);
@@ -1062,40 +1200,82 @@ export class GpuStrokeEngine implements DrawingEngine {
 		this.dirtyBounds.top = Math.min(this.dirtyBounds.top, top);
 		this.dirtyBounds.right = Math.max(this.dirtyBounds.right, right);
 		this.dirtyBounds.bottom = Math.max(this.dirtyBounds.bottom, bottom);
+	}
 
-		// Grow stampData if needed (5 floats per instance)
-		const needed = this.stampWriteIndex + 5;
+	private pushStampInstance(point: Point): void {
+		if (!this.currentStroke) {
+			return;
+		}
+		const pressure = point.pressure ?? 1;
+		const sizeFactor = this.sizeSampler?.evaluate(pressure) ?? 1;
+		let size = this.currentStroke.size * sizeFactor;
+		if (this.currentStroke.minimumSize && size < 1) {
+			size = 1;
+		}
+		const pixelMode = this.currentStroke.minimumSize && size <= 1;
+		const x = pixelMode ? Math.floor(point.x) + 0.5 : point.x;
+		const y = pixelMode ? Math.floor(point.y) + 0.5 : point.y;
+		const radius = pixelMode ? 0.5 : size / 2;
+		const boundRadius = pixelMode ? 0.5 : radius * (this.tipTransform?.boundFactor ?? 1);
+		this.expandStrokeBounds(x - boundRadius, y - boundRadius, x + boundRadius, y + boundRadius);
+
+		// Grow stampData if needed (6 floats per instance)
+		const needed = this.stampWriteIndex + 6;
 		if (this.stampData.length < needed) {
 			const bigger = new Float32Array(Math.max(needed, this.stampData.length * 2));
 			bigger.set(this.stampData);
 			this.stampData = bigger;
 		}
-		this.stampData[this.stampWriteIndex] = point.x;
-		this.stampData[this.stampWriteIndex + 1] = point.y;
+		this.stampData[this.stampWriteIndex] = x;
+		this.stampData[this.stampWriteIndex + 1] = y;
 		this.stampData[this.stampWriteIndex + 2] = radius;
-		this.stampData[this.stampWriteIndex + 3] = opacity;
+		this.stampData[this.stampWriteIndex + 3] = this.strokeAlpha(pressure);
 		this.stampData[this.stampWriteIndex + 4] = this.currentStroke.hardness / 100;
+		this.stampData[this.stampWriteIndex + 5] = pixelMode ? 1 : 0;
 		this.stampWriteIndex = needed;
 	}
 
-	private runStampPass(instanceCount: number): void {
-		const bytes = instanceCount * 5 * 4; // 5 floats × 4 bytes each
-		this.ensureInstanceCapacity(bytes);
+	private runStrokeStampPass(stampCount: number, segmentCount: number): void {
+		const gl = this.gl;
+		this.ensureInstanceCapacity(Math.max(stampCount * 6, segmentCount * 8) * 4);
 		if (!this.instanceBuffer) {
 			return;
 		}
-
-		this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.instanceBuffer);
-		this.gl.bufferSubData(this.gl.ARRAY_BUFFER, 0, this.stampData.subarray(0, instanceCount * 5));
-
 		this.bindTarget(this.maskTex, null, null);
-		this.gl.enable(this.gl.BLEND);
-		this.gl.blendEquationSeparate(this.maxBlendEquation, this.maxBlendEquation);
-		this.gl.blendFuncSeparate(this.gl.ONE, this.gl.ONE, this.gl.ONE, this.gl.ONE);
-		this.gl.useProgram(this.stampProgram.program);
-		this.gl.uniform2f(this.uniform(this.stampProgram, 'uCanvasSize'), this.width, this.height);
-		this.gl.bindVertexArray(this.stampVao);
-		this.gl.drawArraysInstanced(this.gl.TRIANGLES, 0, 6, instanceCount);
+		gl.enable(gl.BLEND);
+		gl.blendEquationSeparate(this.maxBlendEquation, this.maxBlendEquation);
+		gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE);
+		const shape = this.currentStroke?.tipShape === 'square' ? 1 : this.currentStroke?.tipShape === 'triangle' ? 2 : 0;
+
+		if (stampCount > 0) {
+			gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
+			gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.stampData.subarray(0, stampCount * 6));
+			gl.useProgram(this.stampProgram.program);
+			gl.uniform2f(this.uniform(this.stampProgram, 'uCanvasSize'), this.width, this.height);
+			if (this.tipTransform) {
+				// helper matrices are row-major; WebGL uploads column-major
+				const f = this.tipTransform.forward;
+				gl.uniformMatrix2fv(this.uniform(this.stampProgram, 'uTransform'), false, [f[0], f[2], f[1], f[3]]);
+				gl.uniform1i(this.uniform(this.stampProgram, 'uShape'), shape);
+			}
+			gl.bindVertexArray(this.stampVao);
+			gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, stampCount);
+		}
+
+		if (segmentCount > 0 && this.tipTransform) {
+			gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
+			gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.segmentData.subarray(0, segmentCount * 8));
+			gl.useProgram(this.segmentProgram.program);
+			gl.uniform2f(this.uniform(this.segmentProgram, 'uCanvasSize'), this.width, this.height);
+			gl.uniform1f(this.uniform(this.segmentProgram, 'uBoundFactor'), this.tipTransform.boundFactor);
+			const inv = this.tipTransform.inverse;
+			gl.uniformMatrix2fv(this.uniform(this.segmentProgram, 'uInverseTransform'), false, [inv[0], inv[2], inv[1], inv[3]]);
+			gl.uniform1i(this.uniform(this.segmentProgram, 'uShape'), shape);
+			gl.uniform1f(this.uniform(this.segmentProgram, 'uHardness'), (this.currentStroke?.hardness ?? 100) / 100);
+			gl.bindVertexArray(this.segmentVao);
+			gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, segmentCount);
+		}
+
 		this.cleanupDrawState();
 	}
 
@@ -1113,22 +1293,33 @@ export class GpuStrokeEngine implements DrawingEngine {
 		}
 		this.instanceBuffer = buffer;
 		this.instanceCapacityBytes = capacity;
-
-		this.gl.bindVertexArray(this.stampVao);
 		this.gl.bindBuffer(this.gl.ARRAY_BUFFER, buffer);
 		this.gl.bufferData(this.gl.ARRAY_BUFFER, capacity, this.gl.DYNAMIC_DRAW);
+
+		this.gl.bindVertexArray(this.stampVao);
 		this.gl.enableVertexAttribArray(0);
-		this.gl.vertexAttribPointer(0, 2, this.gl.FLOAT, false, 20, 0);
+		this.gl.vertexAttribPointer(0, 2, this.gl.FLOAT, false, 24, 0);
 		this.gl.vertexAttribDivisor(0, 1);
 		this.gl.enableVertexAttribArray(1);
-		this.gl.vertexAttribPointer(1, 1, this.gl.FLOAT, false, 20, 8);
+		this.gl.vertexAttribPointer(1, 1, this.gl.FLOAT, false, 24, 8);
 		this.gl.vertexAttribDivisor(1, 1);
 		this.gl.enableVertexAttribArray(2);
-		this.gl.vertexAttribPointer(2, 1, this.gl.FLOAT, false, 20, 12);
+		this.gl.vertexAttribPointer(2, 1, this.gl.FLOAT, false, 24, 12);
 		this.gl.vertexAttribDivisor(2, 1);
 		this.gl.enableVertexAttribArray(3);
-		this.gl.vertexAttribPointer(3, 1, this.gl.FLOAT, false, 20, 16);
+		this.gl.vertexAttribPointer(3, 1, this.gl.FLOAT, false, 24, 16);
 		this.gl.vertexAttribDivisor(3, 1);
+		this.gl.enableVertexAttribArray(4);
+		this.gl.vertexAttribPointer(4, 1, this.gl.FLOAT, false, 24, 20);
+		this.gl.vertexAttribDivisor(4, 1);
+
+		this.gl.bindVertexArray(this.segmentVao);
+		for (let i = 0; i < 4; i += 1) {
+			this.gl.enableVertexAttribArray(i);
+			this.gl.vertexAttribPointer(i, 2, this.gl.FLOAT, false, 32, i * 8);
+			this.gl.vertexAttribDivisor(i, 1);
+		}
+
 		this.gl.bindVertexArray(null);
 		this.gl.bindBuffer(this.gl.ARRAY_BUFFER, null);
 	}

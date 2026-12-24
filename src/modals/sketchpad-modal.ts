@@ -12,7 +12,7 @@ import { createGridOverlay, drawGrid, clearGrid } from '../ui/grid-overlay';
 import { CursorOverlay } from '../ui/cursor-overlay';
 import { createPenPatchCover, type PenPatchCover, type StaleHoverPoint } from '../ui/pen-veil';
 import type SketchpadPlugin from '../main';
-import type { LayerName, OraDocument, OraLayer, ViewTool } from '../utilities/types';
+import type { LayerName, OraDocument, OraLayer, ToolName, ViewTool } from '../utilities/types';
 import { DEFAULT_FILE_NAME, MAX_EXTRA_LAYERS, TOOL_TIP_MAX_SIZE, toolCursorClasses } from '../utilities/constants';
 import { sampleDataUrlColor } from '../utilities/layer-colors';
 import { blurControlFocusHandler } from '../utilities/utils';
@@ -499,19 +499,19 @@ export default class SketchpadView extends ItemView {
 		this.registerDomEvent(window, 'blur', () => this.clearPenCursorHold());
 
 		// custom tool cursors
+		// the eraser end uses the eraser's own settings
+		const resolveDrawTool = (tool: ViewTool): ToolName => tool === 'eraser' ? 'eraser' : (this.toolController?.getLastDrawTool() ?? 'pencil');
 		this.cursorOverlay = new CursorOverlay(
 			this.canvasPanel,
 			() => this.toolController?.getCurrentTool() ?? 'pencil',
-			(tool) => {
-				// the eraser end uses the eraser's own size
-				const name = tool === 'eraser' ? 'eraser' : (this.toolController?.getLastDrawTool() ?? 'pencil');
-				return this.plugin.toolSettings[name].size;
-			},
+			(tool) => this.plugin.toolSettings[resolveDrawTool(tool)].size,
 			() => this.viewport?.view.zoom ?? 1,
 			() => this.toolSelected,
 			() => this.viewport?.isTouchDrawActive() ?? false,
 			() => this.plugin.hideCursorWhileDrawing,
 			() => this.engine?.isDrawing() ?? false,
+			(tool) => this.plugin.toolSettings[resolveDrawTool(tool)],
+			() => this.plugin.alwaysCircleTipPreview,
 		);
 		const cursorResizeObserver = new ResizeObserver(() => this.cursorOverlay?.resize());
 		cursorResizeObserver.observe(this.canvasPanel);
@@ -539,6 +539,7 @@ export default class SketchpadView extends ItemView {
 			getViewControls: () => this.viewControls,
 			isActive: () => this.app.workspace.getActiveViewOfType(SketchpadView) === this,
 			isTouchToDrawEnabled: () => this.plugin.touchToDrawEnabled,
+			getRotationSnapDegrees: () => this.plugin.rotationSnap,
 			refreshCursorOverlay: () => this.cursorOverlay?.refresh(),
 
 			onViewTransformChange: () => {
@@ -1149,6 +1150,7 @@ export default class SketchpadView extends ItemView {
 		const isEraser = tool === 'eraser';
 
 		const disabled = !this.toolSelected || !isDrawingTool;
+		this.rightSidebar.querySelector('.sketchpad-presets-panel')?.classList.toggle('sketchpad-disabled', disabled);
 
 		const keepColorPicker = isEyedropper && this.toolSelected;
 
@@ -1157,7 +1159,8 @@ export default class SketchpadView extends ItemView {
 			el.classList.contains('sketchpad-color-picker') ||
 			el.classList.contains('sketchpad-okhsl-slider') ||
 			el.classList.contains('sketchpad-okhsl-swatch') ||
-			el.classList.contains('sketchpad-okhsl-sliders');
+			el.classList.contains('sketchpad-okhsl-sliders') ||
+			el.classList.contains('sketchpad-okhsl-swatch-grid');
 		const isDimmed = (el: Element): boolean => {
 			const isColor = isColorControl(el);
 			// keeps color picker usable when eyedropper is active
@@ -1168,12 +1171,13 @@ export default class SketchpadView extends ItemView {
 			return disabled || (disableColor && isColor);
 		};
 
+		const spacingEnabled = this.toolSettingsSidebar?.spacingEnabledInput.checked ?? true;
 		this.rightSidebar
 			.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>(
-				'input, select, button:not(.sketchpad-expand-collapse-button):not(.sketchpad-panel-move-button)',
+				'input, select, button:not(.sketchpad-expand-collapse-button):not(.sketchpad-panel-move-button):not(.sketchpad-preset-menu-button)',
 			)
 			.forEach((el) => {
-				el.disabled = isDimmed(el);
+				el.disabled = isDimmed(el) || (el === this.toolSettingsSidebar?.tipSpacingInput && !spacingEnabled);
 			});
 
 		// blocks pressure curves' pointer events
@@ -1203,6 +1207,9 @@ export default class SketchpadView extends ItemView {
 		for (const child of Array.from(okhslPanel?.children ?? [])) {
 			if (child.instanceOf(HTMLElement) && !child.classList.contains('sketchpad-tool-sidebar-title')) {
 				child.style.opacity = isDimmed(child) ? '0.4' : '';
+				if (child.classList.contains('sketchpad-okhsl-swatch-grid')) {
+					child.classList.toggle('sketchpad-disabled', isDimmed(child));
+				}
 			}
 		}
 	}
@@ -1653,6 +1660,14 @@ export default class SketchpadView extends ItemView {
 
 	public updateCursorConfig(): void {
 		this.cursorOverlay?.refresh();
+	}
+
+	public updateColorSwatches(): void {
+		this.toolSettingsSidebar?.okhslPicker.refreshSwatches();
+	}
+
+	public updateToolPresets(): void {
+		this.toolSettingsSidebar?.refreshPresets();
 	}
 
 	private handleGridToggle(enabled: boolean): void {

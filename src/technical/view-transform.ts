@@ -27,6 +27,27 @@ export function clampRotation(rotation: number): number {
 	return Math.min(MAX_ROTATION, Math.max(MIN_ROTATION, rotation));
 }
 
+// wraps an angle in degrees into (-180, 180]
+export function normalizeDegrees(value: number): number {
+	let normalized = value;
+	while (normalized > 180) {
+		normalized -= 360;
+	}
+	while (normalized <= -180) {
+		normalized += 360;
+	}
+	return normalized;
+}
+
+// normalizes and, when stepDegrees > 0, snaps to the nearest multiple of it
+export function snapRotation(rotationDegrees: number, stepDegrees: number): number {
+	const normalized = normalizeDegrees(rotationDegrees);
+	if (stepDegrees <= 0) {
+		return clampRotation(normalized);
+	}
+	return clampRotation(normalizeDegrees(Math.round(normalized / stepDegrees) * stepDegrees));
+}
+
 // scale factor applied to each axis, preserving flip
 function axisScale(zoom: number, flip: boolean): number {
 	return flip ? -zoom : zoom;

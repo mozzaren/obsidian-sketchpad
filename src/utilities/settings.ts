@@ -1,8 +1,8 @@
-import { PluginSettingTab, Setting, setIcon } from 'obsidian';
+import { PluginSettingTab, Setting, setIcon, type SliderComponent, type TextComponent } from 'obsidian';
 import SketchpadPlugin from '../main';
 import type { LayerName, RotateAction, SizeAction, ViewTool } from './types';
-import { MODIFIER_HOTKEY_KEYS, MIN_ROTATE_SENSITIVITY, MAX_ROTATE_SENSITIVITY, DEFAULT_FILE_NAME, DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT, MAX_IMAGE_DIMENSION, MAX_GRID_SIZE, AUTOSAVE_INTERVAL_OPTIONS, DEFAULT_PREDICTION_DISTANCE_MS, MIN_PREDICTION_DISTANCE_MS, MAX_PREDICTION_DISTANCE_MS, MIN_PREDICTION_SENSITIVITY, MAX_PREDICTION_SENSITIVITY, DEFAULT_PREDICTION_SENSITIVITY } from './constants';
-import { normalizeHotkeyKey } from './utils';
+import { MODIFIER_HOTKEY_KEYS, MIN_ROTATE_SENSITIVITY, MAX_ROTATE_SENSITIVITY, MIN_ROTATION_SNAP, MAX_ROTATION_SNAP, DEFAULT_FILE_NAME, DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT, MAX_IMAGE_DIMENSION, MAX_GRID_SIZE, AUTOSAVE_INTERVAL_OPTIONS, DEFAULT_PREDICTION_DISTANCE_MS, MIN_PREDICTION_DISTANCE_MS, MAX_PREDICTION_DISTANCE_MS, MIN_PREDICTION_SENSITIVITY, MAX_PREDICTION_SENSITIVITY, DEFAULT_PREDICTION_SENSITIVITY, COLOR_SWATCH_COUNT_OPTIONS, DEFAULT_COLOR_SWATCHES } from './constants';
+import { normalizeHotkeyKey, sanitizeColorSwatches } from './utils';
 import { ConfirmModal, type ConfirmChoice } from '../modals/confirm-modal';
 import {
     ROTATE_HOTKEY_ACTIONS,
@@ -100,13 +100,71 @@ export class SketchpadSettingTab extends PluginSettingTab
             });
 
         new Setting(containerEl)
+            .setName('Always show circle cursor')
+            .setDesc('Shows a circular cursor outline on the canvas regardless of tip shape settings. The tip preview in tool settings still shows the actual tip shape.')
+            .addToggle((toggle) => {
+                toggle
+                    .setValue(this.plugin.alwaysCircleTipPreview)
+                    .onChange(async (value) => {
+                        this.plugin.alwaysCircleTipPreview = value;
+                        await this.plugin.saveToolSettings();
+                        this.plugin.notifyCursorSettingsChanged();
+                    });
+            });
+
+        new Setting(containerEl)
+            .setName('Color swatch count')
+            .setDesc('Number of color swatches shown in the color picker panel. Click a swatch to apply its color to the current tool; press and hold a swatch to save the current tool color into it.')
+            .addDropdown((dropdown) => {
+                for (const count of COLOR_SWATCH_COUNT_OPTIONS) {
+                    dropdown.addOption(String(count), String(count));
+                }
+                dropdown.setValue(String(this.plugin.colorSwatchCount));
+                dropdown.onChange(async (value) => {
+                    this.plugin.colorSwatchCount = Number.parseInt(value, 10);
+                    this.plugin.colorSwatches = sanitizeColorSwatches(this.plugin.colorSwatches, this.plugin.colorSwatchCount);
+                    if (this.plugin.colorSwatchCount === 0) this.plugin.colorSwatchesOnly = false;
+                    await this.plugin.saveToolSettings();
+                    this.plugin.notifyColorSwatchSettingsChanged();
+                });
+            });
+
+        new Setting(containerEl)
+            .setName('Reset color swatches')
+            .addButton((button) => {
+                button
+                    .setButtonText('Reset')
+                    .onClick(async () => {
+                        const choice = await new Promise<ConfirmChoice>((resolve) => {
+                            new ConfirmModal(
+                                this.app,
+                                'Reset all color swatches to their default colors? This cannot be undone.',
+                                resolve,
+                                'Reset',
+                                'Cancel',
+                            ).open();
+                        });
+                        if (choice !== 'yes') return;
+                        this.plugin.colorSwatches = sanitizeColorSwatches(DEFAULT_COLOR_SWATCHES, this.plugin.colorSwatchCount);
+                        await this.plugin.saveToolSettings();
+                        this.plugin.notifyColorSwatchSettingsChanged();
+                    });
+            });
+
+        this.addSliderSetting(containerEl, {
+            name: `Snap rotation ( ${MIN_ROTATION_SNAP} = OFF )`,
+            desc: 'Snap canvas rotation to multiples of this degree value. Only applies to the rotate tool and touch rotate. Rotate hotkeys and rotation slider are not affected.',
+            min: MIN_ROTATION_SNAP,
+            max: MAX_ROTATION_SNAP,
+            value: this.plugin.rotationSnap,
+            onChange: (value) => {
+                this.plugin.rotationSnap = value;
+            },
+        });
+
+        new Setting(containerEl)
             .setName('Pointer prediction')
             .setHeading();
-
-        let distanceSlider: import('obsidian').SliderComponent;
-        let sensitivitySlider: import('obsidian').SliderComponent;
-        let distanceSetting: import('obsidian').Setting;
-        let predSensitivitySetting: import('obsidian').Setting;
 
         new Setting(containerEl)
             .setName('Enable pointer prediction')
@@ -121,42 +179,34 @@ export class SketchpadSettingTab extends PluginSettingTab
                         await this.plugin.saveToolSettings();
                         this.plugin.notifyPredictionSettingsChanged();
                         // enable/disable the sub-controls
-                        distanceSlider.setDisabled(!value);
-                        sensitivitySlider.setDisabled(!value);
                         distanceSetting.setDisabled(!value);
                         predSensitivitySetting.setDisabled(!value);
                     });
             });
 
-        distanceSetting = new Setting(containerEl)
-            .setName('Prediction distance')
-            .setDesc('How far ahead of the real stroke the prediction renders. Higher setting hides more input lag but may overshoot on fast strokes.')
-            .addSlider((slider) => {
-                distanceSlider = slider;
-                slider
-                    .setLimits(MIN_PREDICTION_DISTANCE_MS, MAX_PREDICTION_DISTANCE_MS, 1)
-                    .setValue(this.plugin.pointerPredictionDistanceMs)
-                    .onChange(async (value) => {
-                        this.plugin.pointerPredictionDistanceMs = value;
-                        await this.plugin.saveToolSettings();
-                        this.plugin.notifyPredictionSettingsChanged();
-                    });
-            });
+        const distanceSetting = this.addSliderSetting(containerEl, {
+            name: 'Prediction distance',
+            desc: 'How far ahead of the real stroke the prediction renders. Higher setting hides more input lag but may overshoot on fast strokes.',
+            min: MIN_PREDICTION_DISTANCE_MS,
+            max: MAX_PREDICTION_DISTANCE_MS,
+            value: this.plugin.pointerPredictionDistanceMs,
+            onChange: (value) => {
+                this.plugin.pointerPredictionDistanceMs = value;
+                this.plugin.notifyPredictionSettingsChanged();
+            },
+        });
 
-        predSensitivitySetting = new Setting(containerEl)
-            .setName('Prediction sensitivity')
-            .setDesc('How readily prediction engages in response to drawing speed. Lower setting is more stable, higher setting feels more responsive on slow lines.')
-            .addSlider((slider) => {
-                sensitivitySlider = slider;
-                slider
-                    .setLimits(MIN_PREDICTION_SENSITIVITY, MAX_PREDICTION_SENSITIVITY, 1)
-                    .setValue(this.plugin.pointerPredictionSensitivity)
-                    .onChange(async (value) => {
-                        this.plugin.pointerPredictionSensitivity = value;
-                        await this.plugin.saveToolSettings();
-                        this.plugin.notifyPredictionSettingsChanged();
-                    });
-            });
+        const predSensitivitySetting = this.addSliderSetting(containerEl, {
+            name: 'Prediction sensitivity',
+            desc: 'How readily prediction engages in response to drawing speed. Lower setting is more stable, higher setting feels more responsive on slow lines.',
+            min: MIN_PREDICTION_SENSITIVITY,
+            max: MAX_PREDICTION_SENSITIVITY,
+            value: this.plugin.pointerPredictionSensitivity,
+            onChange: (value) => {
+                this.plugin.pointerPredictionSensitivity = value;
+                this.plugin.notifyPredictionSettingsChanged();
+            },
+        });
 
         // Apply initial disabled state based on the toggle
         const predictionEnabled = this.plugin.pointerPredictionEnabled;
@@ -318,18 +368,16 @@ export class SketchpadSettingTab extends PluginSettingTab
                 });
             });
 
-        new Setting(containerEl)
-            .setName('Grid opacity')
-            .addSlider((slider) => {
-                slider
-                    .setLimits(0, 100, 1)
-                    .setValue(this.plugin.gridOpacity)
-                    .onChange(async (value) => {
-                        this.plugin.gridOpacity = Math.round(value);
-                        await this.plugin.saveToolSettings();
-                        this.plugin.notifyGridSettingsChanged();
-                    });
-            });
+        this.addSliderSetting(containerEl, {
+            name: 'Grid opacity',
+            min: 0,
+            max: 100,
+            value: this.plugin.gridOpacity,
+            onChange: (value) => {
+                this.plugin.gridOpacity = value;
+                this.plugin.notifyGridSettingsChanged();
+            },
+        });
 
         new Setting(containerEl)
             .setName('Tool hotkeys')
@@ -342,25 +390,21 @@ export class SketchpadSettingTab extends PluginSettingTab
 
         new Setting(containerEl)
             .setName('Canvas rotation hotkeys')
-            //.setDesc('Rotate the canvas instantly with a hotkey. A press rotates by the sensitivity below; no hold-to-switch model applies.')
             .setHeading();
 
         for (const action of ROTATE_HOTKEY_ACTIONS) {
             this.addRotateHotkeySetting(containerEl, action);
         }
 
-        const sensitivitySetting = new Setting(containerEl)
-            .setName('Rotate sensitivity')
-            .setDesc(`Degrees the canvas rotates per press of a rotate hotkey.`);
-
-        sensitivitySetting.addSlider((slider) => {
-            slider
-                .setLimits(MIN_ROTATE_SENSITIVITY, MAX_ROTATE_SENSITIVITY, 1)
-                .setValue(this.plugin.rotateSensitivity)
-                .onChange(async (value) => {
-                    this.plugin.rotateSensitivity = Math.round(value);
-                    await this.plugin.saveToolSettings();
-                });
+        this.addSliderSetting(containerEl, {
+            name: 'Rotate sensitivity',
+            desc: 'Degrees the canvas rotates per press of a rotate hotkey.',
+            min: MIN_ROTATE_SENSITIVITY,
+            max: MAX_ROTATE_SENSITIVITY,
+            value: this.plugin.rotateSensitivity,
+            onChange: (value) => {
+                this.plugin.rotateSensitivity = value;
+            },
         });
 
         new Setting(containerEl)
@@ -370,6 +414,79 @@ export class SketchpadSettingTab extends PluginSettingTab
         for (const action of SIZE_HOTKEY_ACTIONS) {
             this.addSizeHotkeySetting(containerEl, action);
         }
+    }
+
+    // Renders a slider paired with a synced number input. The input and plugin
+    // value update on every drag step; disk writes happen when the drag ends.
+    private addSliderSetting(
+        containerEl: HTMLElement,
+        options: {
+            name: string;
+            desc?: string;
+            min: number;
+            max: number;
+            value: number;
+            onChange: (value: number) => void;
+        },
+    ): Setting {
+        const { min, max, value } = options;
+        let slider!: SliderComponent;
+        let input!: TextComponent;
+        let current = value;
+
+        const setting = new Setting(containerEl).setName(options.name);
+        if (options.desc) {
+            setting.setDesc(options.desc);
+        }
+        setting.controlEl.classList.add('sketchpad-slider-input-control');
+
+        const apply = (next: number, persist: boolean): void => {
+            const changed = next !== current;
+            current = next;
+            if (slider.getValue() !== next) {
+                slider.setValue(next);
+            }
+            if (input.inputEl.value !== String(next)) {
+                input.setValue(String(next));
+            }
+            if (changed) {
+                options.onChange(next);
+            }
+            if (persist) {
+                void this.plugin.saveToolSettings();
+            }
+        };
+
+        setting.addSlider((s) => {
+            slider = s;
+            s.setLimits(min, max, 1).setValue(value);
+            s.sliderEl.addEventListener('input', () => apply(Math.round(s.getValue()), false));
+            s.sliderEl.addEventListener('change', () => apply(Math.round(s.getValue()), true));
+        });
+        setting.addText((text) => {
+            input = text;
+            text.inputEl.type = 'number';
+            text.inputEl.min = String(min);
+            text.inputEl.max = String(max);
+            text.inputEl.classList.add('sketchpad-slider-input');
+            text.setPlaceholder(String(min));
+            text.setValue(String(value));
+            text.onChange((raw) => {
+                const parsed = Number.parseInt(raw, 10);
+                if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+                    apply(parsed, true);
+                }
+            });
+            text.inputEl.addEventListener('blur', () => {
+                const parsed = Number.parseInt(text.inputEl.value, 10);
+                const clamped = Number.isFinite(parsed)
+                    ? Math.min(max, Math.max(min, parsed))
+                    : current;
+                apply(clamped, clamped !== current);
+            });
+        });
+
+        return setting;
     }
 
     private addDefaultLayerOrderSetting(containerEl: HTMLElement): void {

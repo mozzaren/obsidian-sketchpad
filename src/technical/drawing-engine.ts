@@ -1,4 +1,5 @@
 import type { LayerName, OraDocument, OraLayer, Point, SelectionBounds, SelectionTransform, StrokeParams, ToolName } from '../utilities/types';
+import type { ViewTransform } from './view-transform';
 
 export interface DrawingEngine {
 	isDrawing(): boolean;
@@ -8,7 +9,7 @@ export interface DrawingEngine {
 	setPaperColor(color: string): void;
 
 	appendPoint(point: Point): void;
-	beginStroke(layer: OraLayer, point: Point, stroke: StrokeParams & { tool: ToolName }): void;
+	beginStroke(layer: OraLayer, point: Point, stroke: StrokeParams & { tool: ToolName }, view?: ViewTransform): void;
 	finishStroke(layer: OraLayer): void;
 	// discards an in-progress stroke without committing it to history
 	cancelStroke(): void;

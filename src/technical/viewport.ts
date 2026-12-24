@@ -1,4 +1,4 @@
-import {clampRotation, clampZoom, cssTransformFor, fitToView, DEFAULT_VIEW_TRANSFORM, type ViewTransform,} from './view-transform';
+import {clampRotation, clampZoom, cssTransformFor, fitToView, normalizeDegrees, snapRotation, DEFAULT_VIEW_TRANSFORM, type ViewTransform,} from './view-transform';
 import { syncViewControls, type ViewControlElements } from '../ui/left-sidebar';
 import {toolCursorClasses, ROTATE_TOOL_SENSITIVITY, ZOOM_TOOL_SENSITIVITY, ZOOM_TOOL_CLICK_FACTOR, WHEEL_ZOOM_FACTOR,} from '../utilities/constants';
 import type { Point, ViewTool } from '../utilities/types';
@@ -12,6 +12,7 @@ export interface ViewportDeps {
 	getViewControls: () => ViewControlElements | undefined;
 	isActive: () => boolean;
 	isTouchToDrawEnabled: () => boolean;
+	getRotationSnapDegrees: () => number; // 0 = off, otherwise degrees per snap step
 
 	refreshCursorOverlay?: () => void;	// called when the custom tool cursor should be redrawn
 
@@ -44,6 +45,9 @@ export class CanvasViewport {
 		stackCenter: { x: 0, y: 0 },
 	};
 	private rotatePreviousAngle = 0;
+	// unsnapped cumulative rotation during a rotate-tool drag, so snapping a
+	// display value never swallows small incremental moves
+	private rotateToolRawRotation = 0;
 	// pointer that started a mouse/pen-style view-tool drag; needed to release
 	// its capture when a touch gesture supersedes the drag
 	private viewGesturePointerId: number | null = null;
@@ -300,6 +304,7 @@ export class CanvasViewport {
 
 		const center = this.getPanelCenter();
 		this.rotatePreviousAngle = Math.atan2(event.clientY - center.y, event.clientX - center.x);
+		this.rotateToolRawRotation = this.view.rotation;
 
 		this.capturePointer(event);
 	}
@@ -314,7 +319,19 @@ export class CanvasViewport {
 
 		this.rotatePreviousAngle = angle;
 
-		this.rotateAroundScreenCenter((delta * 180) / Math.PI);
+		const deltaDegrees = (delta * 180) / Math.PI;
+		// endRotate() calls this once more at the release position; without
+		// movement it must not snap an off-grid rotation just from a click.
+		if (deltaDegrees === 0) {
+			return;
+		}
+
+		this.rotateToolRawRotation += deltaDegrees;
+		const target = snapRotation(this.rotateToolRawRotation, this.deps.getRotationSnapDegrees());
+		if (target === this.view.rotation) {
+			return;
+		}
+		this.applyRotationAroundScreenCenter(target);
 	}
 
 	endRotate(event: PointerEvent): void {
@@ -337,17 +354,17 @@ export class CanvasViewport {
 	}
 
 	// rotates the canvas by the given number of degrees (counter-clockwise
-	// for negative values), normalizing to (-180, 180].
+	// for negative values), normalizing to (-180, 180]. 
+	// Used by rotate hotkeys
 	rotateBy(degrees: number): void {
 		this.invalidateGeometryCache();
-		this.rotateAroundScreenCenter(degrees);
+		this.applyRotationAroundScreenCenter(clampRotation(normalizeDegrees(this.view.rotation + degrees)));
 	}
 
-	private rotateAroundScreenCenter(degrees: number): void {
+	private applyRotationAroundScreenCenter(rotation: number): void {
 		const center = this.getPanelCenter();
 		const anchorDoc = this.getPointFromClient(center.x, center.y);
-		const newRotation = clampRotation(this.normalizeDegrees(this.view.rotation + degrees));
-		this.applyAnchoredViewTransform(anchorDoc, center, this.view.zoom, newRotation);
+		this.applyAnchoredViewTransform(anchorDoc, center, this.view.zoom, rotation);
 	}
 
 
@@ -682,7 +699,10 @@ export class CanvasViewport {
 
 		const deltaRadians = this.wrapAngleDelta(angle - this.touchGestureStart.startAngle);
 		const deltaDegrees = (deltaRadians * 180) / Math.PI;
-		const rotation = clampRotation(this.normalizeDegrees(this.touchGestureStart.startRotation + deltaDegrees));
+		const rotation = snapRotation(
+			this.touchGestureStart.startRotation + deltaDegrees,
+			this.deps.getRotationSnapDegrees(),
+		);
 
 		this.applyAnchoredViewTransform(this.touchGestureStart.anchorDoc, { x: midX, y: midY }, zoom, rotation);
 	}
@@ -712,16 +732,5 @@ export class CanvasViewport {
 		this.view.panY = anchorScreen.y - stackCenter.y - rotatedY;
 		this.applyViewTransform();
 		this.updateViewControlsUI();
-	}
-
-	private normalizeDegrees(value: number): number {
-		let normalized = value;
-		while (normalized > 180) {
-			normalized -= 360;
-		}
-		while (normalized <= -180) {
-			normalized += 360;
-		}
-		return normalized;
 	}
 }
